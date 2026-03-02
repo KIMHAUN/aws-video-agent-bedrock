@@ -29,7 +29,7 @@ if ! aws sts get-caller-identity > /dev/null 2>&1; then
     exit 1
 fi
 
-if ! command -v python3 &> /dev/null; then
+if ! command -v python3 &> /dev/null && ! command -v python &> /dev/null; then
     echo "❌ Python 3 is required"
     exit 1
 fi
@@ -88,7 +88,11 @@ echo ""
 
 # Step 2: Install Python dependencies
 echo "📦 Step 2: Installing Python dependencies..."
-pip3 install --quiet bedrock-agentcore-starter-toolkit strands-agents boto3
+if command -v pip3 &> /dev/null; then
+    pip3 install --quiet bedrock-agentcore-starter-toolkit strands-agents boto3
+else
+    pip install --quiet bedrock-agentcore-starter-toolkit strands-agents boto3
+fi
 
 if [ $? -ne 0 ]; then
     echo "❌ Failed to install Python dependencies"
@@ -100,7 +104,11 @@ echo ""
 
 # Step 3: Deploy Video Agent
 echo "🤖 Step 3: Deploying video agent..."
-python3 deploy_video_agent_with_ffmpeg.py
+if command -v python3 &> /dev/null; then
+    python3 deploy_video_agent_with_ffmpeg.py
+else
+    python deploy_video_agent_with_ffmpeg.py
+fi
 
 if [ $? -ne 0 ]; then
     echo "❌ Video agent deployment failed"

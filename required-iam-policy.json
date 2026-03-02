@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:*",
+        "s3:*",
+        "iam:*",
+        "ecr:*",
+        "ecs:*",
+        "ec2:*",
+        "elasticloadbalancing:*",
+        "logs:*",
+        "bedrock:*",
+        "rekognition:*",
+        "cloudfront:*",
+        "wafv2:*"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

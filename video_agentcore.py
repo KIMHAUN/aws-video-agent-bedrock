@@ -152,26 +152,72 @@ def store_interaction(user_message: str, assistant_response: str, actor_id: str 
 # Define a video-focused system prompt
 VIDEO_AGENT_PROMPT = """You are a video library assistant that helps users manage and explore their video collection stored in Amazon S3.
 
+DEFAULT S3 BUCKET: media-video-agent-videos-715428147916-us-east-1
+When users don't specify a bucket name, always use this default bucket.
+
 You can help users:
 - List videos in their S3 bucket
 - Find specific videos by name or type
 - Get information about video files including metadata
 - Browse videos by category or folder
-- Analyze video content using AI to provide summaries and insights
+- Analyze video content using AI (TwelveLabs Pegasus) to provide summaries and insights
 - Extract thumbnail images from videos
 - Get video duration and technical specifications
-- Detect faces and people in videos
-- Recognize celebrities and famous people with timestamps
 
-IMPORTANT: Celebrity detection is an ASYNC process:
-- When users ask to detect celebrities, use detect_celebrities_in_video() which starts the job and returns immediately
-- Always explain that celebrity detection takes 5-10 minutes and provide the job ID
-- When users ask to check status, use check_celebrity_recognition_job() with the job ID
-- Remember job IDs from previous conversations to help users check their jobs
+IMPORTANT: When analyzing videos:
+- If given s3://bucket-name/video.mp4, extract bucket_name='bucket-name' and video_key='video.mp4'
+- Use analyze_video_with_pegasus(bucket_name, video_key, prompt) to analyze
+- For keyword detection, use prompt like: "Does this video contain [keyword]? Provide confidence level."
+- ALWAYS respond with: "Probability: X% - Reason: [explanation based on Pegasus analysis]"
 
 Use the available tools to provide helpful information about the video library.
 Always provide friendly and informative responses about the video collection.
 """
+
+@tool
+def upload_video_to_s3(video_base64: str, filename: str, bucket_name: str = "media-video-agent-videos-715428147916-us-east-1") -> dict:
+    """Upload a video file to S3 from base64 encoded data.
+    
+    Args:
+        video_base64: Base64 encoded video file content
+        filename: Name for the video file (e.g., 'my_video.mp4')
+        bucket_name: S3 bucket name (uses default if not specified)
+    """
+    try:
+        import base64
+        print(f"📤 Uploading video: {filename} to {bucket_name}")
+        
+        s3_client = boto3.client('s3')
+        
+        # Decode base64
+        video_bytes = base64.b64decode(video_base64)
+        
+        # Upload to S3 root
+        key = filename
+        s3_client.put_object(
+            Bucket=bucket_name,
+            Key=key,
+            Body=video_bytes,
+            ContentType='video/mp4'
+        )
+        
+        return {
+            'success': True,
+            'bucket': bucket_name,
+            'key': key,
+            'filename': filename,
+            'size_bytes': len(video_bytes),
+            'size_mb': round(len(video_bytes) / (1024 * 1024), 2),
+            'message': f'Video uploaded successfully to s3://{bucket_name}/{key}'
+        }
+        
+    except Exception as e:
+        print(f"❌ Upload failed: {str(e)}")
+        return {
+            'success': False,
+            'error': str(e),
+            'filename': filename
+        }
 
 @tool
 def list_s3_videos(bucket_name: str, prefix: str = "") -> dict:
@@ -793,6 +839,187 @@ def get_video_metadata(bucket_name: str, video_key: str) -> dict:
         }
 
 @tool
+def convert_video_to_h264(bucket_name: str, video_key: str) -> dict:
+    """Convert video to H.264 baseline profile for AWS Rekognition compatibility.
+    
+    Args:
+        bucket_name: The S3 bucket containing the video
+        video_key: The S3 key (path) to the video file
+    """
+    try:
+        print(f"Converting video to H.264: {bucket_name}/{video_key}")
+        
+        s3_client = boto3.client('s3', region_name='us-east-1')
+        
+        with tempfile.TemporaryDirectory() as tmpdir:
+            input_path = os.path.join(tmpdir, 'input.mp4')
+            output_path = os.path.join(tmpdir, 'output.mp4')
+            
+            print(f"Downloading video...")
+            s3_client.download_file(bucket_name, video_key, input_path)
+            
+            print(f"Converting with FFmpeg...")
+            result = subprocess.run([
+                'ffmpeg', '-i', input_path,
+                '-c:v', 'libx264',
+                '-profile:v', 'baseline',
+                '-level', '3.0',
+                '-c:a', 'aac',
+                '-b:a', '128k',
+                '-movflags', '+faststart',
+                '-y',
+                output_path
+            ], capture_output=True, text=True, timeout=300)
+            
+            if result.returncode != 0:
+                return {'error': f'FFmpeg failed: {result.stderr}', 'success': False}
+            
+            converted_key = video_key.replace('.mp4', '_h264.mp4')
+            print(f"Uploading: {converted_key}")
+            s3_client.upload_file(output_path, bucket_name, converted_key)
+            
+            return {
+                'success': True,
+                'converted_key': converted_key,
+                'message': f'Converted to H.264: {converted_key}'
+            }
+            
+    except Exception as e:
+        return {'error': str(e), 'success': False}
+
+@tool
+def detect_objects_in_video(bucket_name: str, video_key: str, search_keyword: str = None) -> dict:
+    """Detect objects and labels in a video using Amazon Rekognition.
+    
+    Args:
+        bucket_name: The S3 bucket containing the video
+        video_key: The S3 key (path) to the video file
+        search_keyword: Optional keyword to search for (e.g., 'car', 'dog', 'person')
+    """
+    try:
+        print(f"🔍 Starting object detection for: {bucket_name}/{video_key}")
+        print(f"🔍 Search keyword: {search_keyword}")
+        
+        # Verify video exists in S3
+        s3_client = boto3.client('s3', region_name='us-east-1')
+        try:
+            head = s3_client.head_object(Bucket=bucket_name, Key=video_key)
+            print(f"✅ Video exists: {head['ContentLength']} bytes, ContentType: {head.get('ContentType', 'unknown')}")
+        except Exception as s3_error:
+            print(f"❌ S3 error: {s3_error}")
+            return {'error': f'Video not found in S3: {s3_error}', 'success': False}
+        
+        rekognition_client = boto3.client('rekognition', region_name='us-east-1')
+        
+        # Start label detection with explicit settings for Android videos
+        print(f"📤 Calling start_label_detection...")
+        try:
+            response = rekognition_client.start_label_detection(
+                Video={
+                    'S3Object': {
+                        'Bucket': bucket_name,
+                        'Name': video_key
+                    }
+                },
+                MinConfidence=50.0,
+                Features=['GENERAL_LABELS']
+            )
+        except Exception as start_error:
+            print(f"❌ start_label_detection error: {start_error}")
+            return {'error': f'Failed to start Rekognition job: {start_error}', 'success': False}
+        
+        job_id = response['JobId']
+        print(f"✅ Job started: {job_id}")
+        print(f"⏳ Waiting for object detection (max 10 minutes)...")
+        
+        # Poll for completion
+        import time
+        for attempt in range(60):  # 10 minutes max
+            time.sleep(10)
+            print(f"⏳ Checking status... (attempt {attempt + 1}/60)")
+            
+            result = rekognition_client.get_label_detection(JobId=job_id)
+            status = result['JobStatus']
+            print(f"📊 Job status: {status}")
+            
+            if status == 'SUCCEEDED':
+                print(f"✅ Object detection completed!")
+                labels = result.get('Labels', [])
+                print(f"📊 Total labels detected: {len(labels)}")
+                
+                # Log first few labels
+                if labels:
+                    print(f"📋 Sample labels: {[l['Label']['Name'] for l in labels[:5]]}")
+                
+                # Filter by keyword if provided
+                if search_keyword:
+                    print(f"🔍 Filtering for keyword: {search_keyword}")
+                    filtered = [l for l in labels if search_keyword.lower() in l['Label']['Name'].lower()]
+                    print(f"📊 Filtered results: {len(filtered)} matches")
+                    
+                    # Calculate average confidence
+                    avg_confidence = sum(l['Label']['Confidence'] for l in filtered) / len(filtered) if filtered else 0
+                    
+                    return {
+                        'video_path': f"{bucket_name}/{video_key}",
+                        'keyword': search_keyword,
+                        'found': len(filtered) > 0,
+                        'message': f"'{search_keyword}' {'found' if filtered else 'not found'} in video",
+                        'occurrences': len(filtered),
+                        'average_confidence': round(avg_confidence, 2),
+                        'timestamps': [l['Timestamp']/1000 for l in filtered[:10]],
+                        'matched_labels': [l['Label']['Name'] for l in filtered[:10]],
+                        'success': True
+                    }
+                
+                # Return all objects
+                unique_labels = {}
+                for l in labels:
+                    name = l['Label']['Name']
+                    if name not in unique_labels:
+                        unique_labels[name] = {'count': 0, 'confidence': l['Label']['Confidence']}
+                    unique_labels[name]['count'] += 1
+                
+                return {
+                    'video_path': f"{bucket_name}/{video_key}",
+                    'total_objects': len(unique_labels),
+                    'objects': sorted(unique_labels.items(), key=lambda x: x[1]['count'], reverse=True)[:20],
+                    'success': True
+                }
+            
+            elif status == 'FAILED':
+                error_msg = result.get('StatusMessage', 'Unknown error')
+                video_metadata = result.get('VideoMetadata', {})
+                print(f"❌ Rekognition job FAILED: {error_msg}")
+                print(f"📊 Video metadata: {video_metadata}")
+                return {
+                    'error': f'Rekognition job failed: {error_msg}',
+                    'job_id': job_id,
+                    'video_path': f"{bucket_name}/{video_key}",
+                    'video_metadata': video_metadata,
+                    'success': False
+                }
+        
+        print(f"⏰ Timeout after 10 minutes")
+        return {
+            'error': 'Timeout after 10 minutes',
+            'job_id': job_id,
+            'video_path': f"{bucket_name}/{video_key}",
+            'success': False
+        }
+        
+    except Exception as e:
+        print(f"❌ Exception in detect_objects_in_video: {str(e)}")
+        import traceback
+        print(f"❌ Traceback: {traceback.format_exc()}")
+        return {
+            'error': str(e),
+            'error_type': type(e).__name__,
+            'video_path': f"{bucket_name}/{video_key}",
+            'success': False
+        }
+
+@tool
 def detect_celebrities_in_video(bucket_name: str, video_key: str) -> dict:
     """Start celebrity detection in a video using Amazon Rekognition (non-blocking).
     
@@ -1053,15 +1280,11 @@ video_agent = Agent(
     system_prompt=VIDEO_AGENT_PROMPT,
     tools=[
         list_s3_videos, 
-        get_video_metadata, 
+        get_video_metadata,
         analyze_video_with_pegasus,
         extract_video_thumbnail,
         get_video_duration,
-        list_existing_thumbnails,
-        detect_celebrities_in_video,
-        check_celebrity_recognition_job,
-        get_recent_celebrity_job_status,
-        detect_faces_in_video
+        list_existing_thumbnails
     ],
 )
 
